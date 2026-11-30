@@ -1,0 +1,281 @@
+import os
+import re
+import sys
+import time
+import logging
+import threading
+from typing import Optional, List, Dict, Any, Union, Tuple
+import requests
+
+from src.pipeline import LeadAcquisitionPipeline, RunMetrics
+
+logger = logging.getLogger(__name__)
+
+class TelegramLeadBot:
+    """
+    Telegram Bot Controller for the Real Estate Lead Engine.
+    Allows triggering lead scraping, email outreach, follow-ups, and
+    retrieving PDF reports directly from a mobile Telegram chat.
+    """
+    def __init__(
+        self,
+        bot_token: Optional[str] = None,
+        authorized_chat_id: Optional[Union[str, int]] = None,
+        pipeline: Optional[LeadAcquisitionPipeline] = None,
+        pdf_report_path: str = "reports/daily_lead_report.pdf"
+    ):
+        self.bot_token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        
+        # Load authorized chat ID(s)
+        raw_chat_id = authorized_chat_id or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        self.authorized_chat_ids = set()
+        if raw_chat_id:
+            for cid in str(raw_chat_id).split(","):
+                clean = cid.strip()
+                if clean:
+                    self.authorized_chat_ids.add(clean)
+
+        self._pipeline = pipeline
+        self.pdf_report_path = pdf_report_path
+        self.session = requests.Session()
+        self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
+
+    @property
+    def pipeline(self) -> LeadAcquisitionPipeline:
+        if self._pipeline is None:
+            self._pipeline = LeadAcquisitionPipeline()
+        return self._pipeline
+
+    def is_authorized(self, chat_id: Union[str, int]) -> bool:
+        """
+        Ensures only the authorized owner can trigger engine operations.
+        """
+        if not self.authorized_chat_ids:
+            return False
+        return str(chat_id) in self.authorized_chat_ids
+
+    def send_message(self, chat_id: Union[str, int], text: str, parse_mode: str = "Markdown") -> bool:
+        """
+        Sends a text message to the specified Telegram chat.
+        Falls back to plain text if Markdown parsing fails.
+        """
+        if not self.bot_token:
+            logger.warning("TELEGRAM_BOT_TOKEN not configured. Skipping send_message.")
+            return False
+
+        url = f"{self.base_url}/sendMessage"
+        payload = {
+            "chat_id": str(chat_id),
+            "text": text,
+            "parse_mode": parse_mode
+        }
+        try:
+            resp = self.session.post(url, json=payload, timeout=15)
+            if resp.status_code == 200:
+                return True
+            # Fallback if markdown error (e.g. unescaped character)
+            if parse_mode:
+                payload.pop("parse_mode", None)
+                retry_resp = self.session.post(url, json=payload, timeout=15)
+                return retry_resp.status_code == 200
+            return False
+        except Exception as e:
+            logger.error(f"Failed to send Telegram message: {e}")
+            return False
+
+    def send_document(self, chat_id: Union[str, int], file_path: str, caption: Optional[str] = None) -> bool:
+        """
+        Uploads and sends a document (e.g. Daily PDF report) to the Telegram chat.
+        """
+        if not self.bot_token or not os.path.exists(file_path):
+            return False
+
+        url = f"{self.base_url}/sendDocument"
+        data = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption
+
+        try:
+            with open(file_path, "rb") as f:
+                files = {"document": f}
+                resp = self.session.post(url, data=data, files=files, timeout=45)
+                return resp.status_code == 200
+        except Exception as e:
+            logger.error(f"Failed to send Telegram document: {e}")
+            return False
+
+    def handle_message(self, chat_id: Union[str, int], text: str) -> str:
+        """
+        Parses commands and city names from incoming Telegram messages.
+        """
+        chat_id_str = str(chat_id)
+        if not self.is_authorized(chat_id_str):
+            return "⛔ Unauthorized access denied. This bot is private to its owner."
+
+        clean_text = text.strip()
+
+        # 1. /start and /help commands
+        if clean_text in ("/start", "/help"):
+            return (
+                "👋 *Real Estate Lead Engine Bot*\n\n"
+                "Control your autonomous lead generation and cold email outreach from anywhere!\n\n"
+                "*Available Commands:*\n"
+                "• Send any city name directly (e.g. `Chicago`, `Austin, TX`, `Miami`)\n"
+                "• `/run <city>` — Trigger outreach for a specific city\n"
+                "• `/status` — View current pipeline & database metrics\n"
+                "• `/followup` — Trigger scheduled follow-up cycle\n"
+                "• `/help` — Show this command menu"
+            )
+
+        # 2. /status command
+        if clean_text == "/status":
+            records = self.pipeline.db.get_records_for_report()
+            total_leads = len(records)
+            stages = {}
+            for r in records:
+                st = r.get("followup_stage", 0)
+                stages[st] = stages.get(st, 0) + 1
+
+            status_msg = (
+                "📊 *Real Estate Engine Status:*\n"
+                f"• Total Contacted Leads: {total_leads}\n"
+                f"• Stage 0 (Initial Email): {stages.get(0, 0)}\n"
+                f"• Stage 1 (Followup 1): {stages.get(1, 0)}\n"
+                f"• Stage 2 (Followup 2): {stages.get(2, 0)}\n"
+                f"• Stage 3 (Final Breakup): {stages.get(3, 0)}\n\n"
+                "System is active and ready."
+            )
+            return status_msg
+
+        # 3. /followup command
+        if clean_text == "/followup":
+            self.send_message(chat_id_str, "⏳ Checking database and dispatching scheduled follow-ups...")
+            try:
+                count = self.pipeline.run_followups(enforce_business_hours=False)
+                return f"✅ Follow-up cycle complete: *{count} follow-up email(s) dispatched*."
+            except Exception as e:
+                return f"❌ Error running follow-ups: {str(e)}"
+
+        # 4. /run <city> or raw city input
+        city = clean_text
+        if clean_text.lower().startswith("/run "):
+            city = clean_text[5:].strip()
+
+        # Basic validation: avoid running if someone typed unknown slash command
+        if city.startswith("/"):
+            return f"❓ Unknown command `{city}`. Type `/help` to see valid commands."
+
+        if len(city) < 2:
+            return "⚠️ Please enter a valid city name (e.g., `Chicago` or `Austin, TX`)."
+
+        # Intermediate notification to user
+        self.send_message(
+            chat_id_str,
+            f"🚀 Starting Lead Engine for *{city}*...\nSearching Google Maps, Instagram & Facebook. Please wait."
+        )
+
+        try:
+            # Add to SheetManager and execute pipeline
+            self.pipeline.sheet_manager.add_location(city)
+            metrics: RunMetrics = self.pipeline.run()
+
+            summary = (
+                f"✅ *Completed {city} Outreach Run!*\n\n"
+                f"• Locations Processed: {metrics.total_locations}\n"
+                f"• Raw Leads Scraped: {metrics.total_scraped}\n"
+                f"• Qualified (No Website): {metrics.total_filtered_no_website}\n"
+                f"• Duplicate Skipped: {metrics.total_duplicates_skipped}\n"
+                f"• Emails Dispatched: {metrics.total_emails_sent}\n"
+            )
+
+            # Send PDF report if generated
+            if os.path.exists(self.pdf_report_path):
+                self.send_document(
+                    chat_id_str,
+                    self.pdf_report_path,
+                    caption=f"📄 Daily Lead Report - {city}"
+                )
+
+            return summary
+        except Exception as e:
+            logger.error(f"Error during lead run for {city}: {e}")
+            return f"❌ Error while running pipeline for {city}: {str(e)}"
+
+    def poll_once(self, offset: int = 0) -> int:
+        """
+        Polls Telegram getUpdates endpoint once and processes any new messages.
+        Returns the next offset value.
+        """
+        if not self.bot_token:
+            return offset
+
+        url = f"{self.base_url}/getUpdates"
+        params = {"offset": offset, "timeout": 10}
+
+        try:
+            resp = self.session.get(url, params=params, timeout=20)
+            if resp.status_code != 200:
+                return offset
+
+            data = resp.json()
+            if not data.get("ok"):
+                return offset
+
+            updates = data.get("result", [])
+            next_offset = offset
+
+            for update in updates:
+                update_id = update.get("update_id", 0)
+                if update_id >= next_offset:
+                    next_offset = update_id + 1
+
+                msg = update.get("message", {})
+                chat = msg.get("chat", {})
+                chat_id = chat.get("id")
+                text = msg.get("text", "")
+
+                if chat_id and text:
+                    reply_text = self.handle_message(str(chat_id), text)
+                    if reply_text:
+                        self.send_message(str(chat_id), reply_text)
+
+            return next_offset
+        except Exception as e:
+            logger.error(f"Polling error: {e}")
+            return offset
+
+    def run_polling(self, poll_interval: float = 1.0, stop_event: Optional[threading.Event] = None):
+        """
+        Continuous long-polling loop for receiving Telegram messages.
+        """
+        print("🤖 Telegram Lead Engine Bot is running and waiting for commands...")
+        print(f"🔒 Whitelisted Chat ID(s): {', '.join(self.authorized_chat_ids) or 'NONE (Access restricted)'}")
+        offset = 0
+        while True:
+            if stop_event and stop_event.is_set():
+                break
+            try:
+                offset = self.poll_once(offset=offset)
+            except KeyboardInterrupt:
+                print("\n🛑 Telegram Bot stopped by user.")
+                break
+            except Exception as e:
+                logger.error(f"Unexpected error in poll loop: {e}")
+            time.sleep(poll_interval)
+
+
+if __name__ == "__main__":
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+    if not bot_token:
+        print("❌ Error: TELEGRAM_BOT_TOKEN environment variable is missing.")
+        print("💡 Create a bot with @BotFather on Telegram and set TELEGRAM_BOT_TOKEN.")
+        sys.exit(1)
+
+    if not chat_id:
+        print("⚠️ Warning: TELEGRAM_CHAT_ID is not set. All incoming messages will be rejected.")
+        print("💡 Message @userinfobot on Telegram to find your chat ID, then set TELEGRAM_CHAT_ID.")
+
+    bot = TelegramLeadBot(bot_token=bot_token, authorized_chat_id=chat_id)
+    bot.run_polling()
