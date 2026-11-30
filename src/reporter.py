@@ -132,3 +132,79 @@ class PDFReporter:
         os.makedirs(os.path.dirname(os.path.abspath(self.output_path)), exist_ok=True)
         pdf.output(self.output_path)
         return self.output_path
+
+    @classmethod
+    def generate_social_dm_report(
+        cls,
+        leads: List[Dict[str, str]],
+        output_path: str = "reports/social_dm_leads.pdf",
+        city: str = "",
+        portfolio_url: str = "https://sajjad-wali-portfolio.vercel.app/"
+    ) -> str:
+        pdf = LeadReportPDF(orientation="P", unit="mm", format="A4")
+        pdf.alias_nb_pages()
+        pdf.add_page()
+        pdf.set_auto_page_break(auto=True, margin=15)
+
+        # 1. Target Locations Section
+        pdf.set_fill_color(240, 244, 248)
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_text_color(20, 30, 50)
+        clean_city = sanitize_pdf_text(city) if city else "All Target Cities"
+        pdf.cell(0, 8, f"Social Media DM Leads | Location: {clean_city}", fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        pdf.ln(3)
+
+        # 2. Leads Table
+        pdf.set_fill_color(225, 235, 245)
+        pdf.set_font("Helvetica", "B", 8)
+        pdf.cell(45, 6, "Agent / Handle", 1, align="L", fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
+        pdf.cell(25, 6, "Platform", 1, align="C", fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
+        pdf.cell(30, 6, "City", 1, align="L", fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
+        pdf.cell(60, 6, "Direct Profile Link", 1, align="L", fill=True, new_x=XPos.RIGHT, new_y=YPos.TOP)
+        pdf.cell(30, 6, "Phone", 1, align="L", fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+        pdf.set_font("Helvetica", "", 7)
+        for lead in leads:
+            name = sanitize_pdf_text(lead.get("Name") or lead.get("name") or "Realtor")[:24]
+            platform = sanitize_pdf_text(lead.get("Platform") or lead.get("source") or "")[:12]
+            l_city = sanitize_pdf_text(lead.get("City") or lead.get("city") or "")[:15]
+            profile_url = (lead.get("Profile_URL") or lead.get("profile_url") or "").strip()
+            link_display = sanitize_pdf_text(profile_url[:35] + "..." if len(profile_url) > 35 else (profile_url or "N/A"))
+            phone = sanitize_pdf_text(lead.get("Phone") or lead.get("phone") or "N/A")[:15]
+
+            pdf.cell(45, 6, name, 1, align="L", new_x=XPos.RIGHT, new_y=YPos.TOP)
+            pdf.cell(25, 6, platform, 1, align="C", new_x=XPos.RIGHT, new_y=YPos.TOP)
+            pdf.cell(30, 6, l_city, 1, align="L", new_x=XPos.RIGHT, new_y=YPos.TOP)
+
+            if profile_url.startswith("http"):
+                pdf.set_text_color(10, 80, 200)
+                pdf.cell(60, 6, link_display, 1, align="L", link=profile_url, new_x=XPos.RIGHT, new_y=YPos.TOP)
+                pdf.set_text_color(0, 0, 0)
+            else:
+                pdf.cell(60, 6, link_display, 1, align="L", new_x=XPos.RIGHT, new_y=YPos.TOP)
+
+            pdf.cell(30, 6, phone, 1, align="L", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+        pdf.ln(6)
+
+        # 3. Ready-to-use DM script box
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.set_text_color(24, 43, 73)
+        pdf.cell(0, 7, "Ready-to-use Social Media DM Pitch (Copy & Paste):", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+        pdf.set_font("Courier", "", 8)
+        pdf.set_fill_color(248, 249, 250)
+        pitch = (
+            f"Hi [Name], I came across your listings in {clean_city} and really liked your profile!\n\n"
+            "I noticed that you don't currently have a dedicated personal website for your listings\n"
+            "and buyer inquiries. I specialize in designing modern, high-converting websites for realtors.\n\n"
+            "Would you be open if I send over a quick 30-second sample preview first?\n\n"
+            f"You can also check out my work here: {portfolio_url}"
+        )
+        pdf.multi_cell(0, 5, sanitize_pdf_text(pitch), 1, fill=True)
+
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        pdf.output(output_path)
+        return output_path

@@ -105,7 +105,7 @@ def test_telegram_bot_run_city_bare_string(mock_pipeline, tmp_path):
         assert "Completed Austin, TX" in res
         assert "Emails Dispatched: 3" in res
         # 5. PDF Report dispatched
-        mock_send_doc.assert_called_once_with("999888777", str(pdf_file), caption="📄 Daily Lead Report - Austin, TX")
+        mock_send_doc.assert_any_call("999888777", str(pdf_file), caption="📄 Daily Lead Report - Austin, TX")
 
 
 def test_telegram_bot_run_city_with_slash_command(mock_pipeline):
@@ -159,3 +159,49 @@ def test_telegram_bot_poll_once_dispatches():
         assert next_offset == 102
         mock_handle.assert_called_once_with("123", "/status")
         mock_send.assert_called_once_with("123", "Status OK")
+
+
+def test_telegram_bot_lazy_pipeline_initialization_uses_app_config(monkeypatch):
+    monkeypatch.setenv("DRY_RUN", "False")
+    monkeypatch.setenv("SENDER_NAME", "Sajjad Wali")
+    monkeypatch.setenv("SENDER_EMAIL", "sajjadwali257@gmail.com")
+    monkeypatch.setenv("SENDER_APP_PASSWORD", "secret123")
+    monkeypatch.setenv("PORTFOLIO_URL", "https://sajjad-wali-portfolio.vercel.app/")
+
+    bot = TelegramLeadBot(bot_token="test_tok", authorized_chat_id="123")
+    pipe = bot.pipeline
+    # Must use config values, NOT hardcoded dry_run=True or Hamzha!
+    assert pipe.dry_run is False
+    assert pipe.emailer.dry_run is False
+    assert pipe.emailer.sender_name == "Sajjad Wali"
+    assert pipe.emailer.sender_email == "sajjadwali257@gmail.com"
+    assert pipe.emailer.portfolio_url == "https://sajjad-wali-portfolio.vercel.app/"
+
+
+def test_telegram_bot_dispatches_social_dm_report(mock_pipeline, tmp_path):
+    pdf_file = tmp_path / "daily_lead_report.pdf"
+    pdf_file.write_text("daily report")
+    social_file = tmp_path / "social_dm_leads.csv"
+    social_file.write_text("Name,Platform,City,Profile_URL\nAgent John,Instagram,Austin,https://instagram.com/agentjohn\n")
+
+    bot = TelegramLeadBot(
+        bot_token="fake_token_123",
+        authorized_chat_id="999888777",
+        pipeline=mock_pipeline,
+        pdf_report_path=str(pdf_file),
+        social_dm_csv_path=str(social_file)
+    )
+
+    with patch.object(bot, "send_message") as mock_send_msg, \
+         patch.object(bot, "send_document") as mock_send_doc, \
+         patch.object(bot, "generate_social_dm_pdf") as mock_gen_pdf:
+        mock_gen_pdf.return_value = str(tmp_path / "social_dm_report.pdf")
+        (tmp_path / "social_dm_report.pdf").write_text("social pdf")
+
+        res = bot.handle_message(chat_id="999888777", text="Austin")
+
+        # Must send daily lead report AND social dm report
+        captions = [call.kwargs.get("caption") or (call.args[2] if len(call.args) > 2 else "") for call in mock_send_doc.call_args_list]
+        assert any("Daily Lead Report" in c for c in captions)
+        assert any("Social Media DM" in c for c in captions)
+

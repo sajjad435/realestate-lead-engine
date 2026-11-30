@@ -23,7 +23,9 @@ class TelegramLeadBot:
         bot_token: Optional[str] = None,
         authorized_chat_id: Optional[Union[str, int]] = None,
         pipeline: Optional[LeadAcquisitionPipeline] = None,
-        pdf_report_path: str = "reports/daily_lead_report.pdf"
+        pdf_report_path: str = "reports/daily_lead_report.pdf",
+        social_dm_csv_path: str = "social_dm_leads.csv",
+        social_dm_pdf_path: str = "reports/social_dm_leads.pdf"
     ):
         self.bot_token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         
@@ -38,13 +40,30 @@ class TelegramLeadBot:
 
         self._pipeline = pipeline
         self.pdf_report_path = pdf_report_path
+        self.social_dm_csv_path = social_dm_csv_path
+        self.social_dm_pdf_path = social_dm_pdf_path
         self.session = requests.Session()
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
 
     @property
     def pipeline(self) -> LeadAcquisitionPipeline:
         if self._pipeline is None:
-            self._pipeline = LeadAcquisitionPipeline()
+            config = AppConfig()
+            self._pipeline = LeadAcquisitionPipeline(
+                csv_path=config.locations_csv_path,
+                db_path=config.database_path,
+                pdf_path=config.pdf_report_path,
+                dry_run=config.dry_run,
+                max_daily_emails=config.max_daily_emails,
+                min_delay=config.email_min_delay_sec,
+                max_delay=config.email_max_delay_sec,
+                sender_email=config.sender_email,
+                sender_password=config.sender_password,
+                sender_name=config.sender_name,
+                portfolio_url=config.portfolio_url,
+                maps_api_key=config.google_maps_api_key,
+                gemini_api_key=config.gemini_api_key
+            )
         return self._pipeline
 
     def is_authorized(self, chat_id: Union[str, int]) -> bool:
@@ -104,6 +123,51 @@ class TelegramLeadBot:
         except Exception as e:
             logger.error(f"Failed to send Telegram document: {e}")
             return False
+
+    def find_daily_pdf(self) -> Optional[str]:
+        """
+        Finds the generated daily lead PDF report across candidate paths.
+        """
+        candidates = [self.pdf_report_path, "reports/daily_lead_report.pdf", "daily_lead_report.pdf"]
+        for p in candidates:
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                return p
+        return None
+
+    def generate_social_dm_pdf(self, city: Optional[str] = None) -> Optional[str]:
+        """
+        Generates a PDF report of real estate agents for manual Instagram/Facebook DMs.
+        """
+        if not os.path.exists(self.social_dm_csv_path):
+            return None
+        import csv
+        leads = []
+        try:
+            with open(self.social_dm_csv_path, mode="r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for r in reader:
+                    leads.append(r)
+        except Exception as e:
+            logger.error(f"Error reading social DM leads: {e}")
+            return None
+
+        if not leads:
+            return None
+
+        filtered = leads
+        if city:
+            clean_c = city.lower().split(",")[0].strip()
+            city_leads = [l for l in leads if clean_c in (l.get("City") or "").lower()]
+            if city_leads:
+                filtered = city_leads
+
+        recent = filtered[-25:]
+        from src.reporter import PDFReporter
+        return PDFReporter.generate_social_dm_report(
+            leads=recent,
+            output_path=self.social_dm_pdf_path,
+            city=city or ""
+        )
 
     def handle_message(self, chat_id: Union[str, int], text: str) -> str:
         """
@@ -189,13 +253,48 @@ class TelegramLeadBot:
                 f"• Emails Dispatched: {metrics.total_emails_sent}\n"
             )
 
-            # Send PDF report if generated
-            if os.path.exists(self.pdf_report_path):
+            # 1. Send Daily Email Outreach PDF report if available
+            daily_pdf = self.find_daily_pdf()
+            if daily_pdf and os.path.exists(daily_pdf):
                 self.send_document(
                     chat_id_str,
-                    self.pdf_report_path,
+                    daily_pdf,
                     caption=f"📄 Daily Lead Report - {city}"
                 )
+
+            # 2. Generate and Send Social DM Leads PDF report
+            try:
+                social_pdf = self.generate_social_dm_pdf(city=city)
+                if social_pdf and os.path.exists(social_pdf):
+                    self.send_document(
+                        chat_id_str,
+                        social_pdf,
+                        caption=f"📱 Social Media DM Leads - {city}"
+                    )
+            except Exception as se:
+                logger.warning(f"Could not generate social DM PDF: {se}")
+
+            # 3. Append clickable social DM links to summary if any exist
+            if os.path.exists(self.social_dm_csv_path):
+                import csv
+                city_clean = city.lower().split(",")[0].strip()
+                social_for_city = []
+                try:
+                    with open(self.social_dm_csv_path, mode="r", encoding="utf-8") as f:
+                        for row in csv.DictReader(f):
+                            if city_clean in (row.get("City") or "").lower():
+                                social_for_city.append(row)
+                except Exception:
+                    pass
+
+                if social_for_city:
+                    summary += f"\n📱 *Social Media DM Leads ({len(social_for_city)} found):*\n"
+                    for idx, s in enumerate(social_for_city[-5:], 1):
+                        s_name = s.get("Name") or "Realtor"
+                        s_plat = s.get("Platform") or "Social"
+                        s_url = s.get("Profile_URL") or ""
+                        summary += f"{idx}. {s_name} ({s_plat}): {s_url}\n"
+                    summary += "\n💡 *DM Pitch:* Tap links above and send preview pitch!"
 
             return summary
         except Exception as e:
