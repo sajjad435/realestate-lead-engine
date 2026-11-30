@@ -7,6 +7,7 @@ import threading
 from typing import Optional, List, Dict, Any, Union, Tuple
 import requests
 
+from src.config import AppConfig
 from src.pipeline import LeadAcquisitionPipeline, RunMetrics
 
 logger = logging.getLogger(__name__)
