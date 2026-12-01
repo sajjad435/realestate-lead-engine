@@ -48,3 +48,12 @@ def test_add_new_location_sanitizes_quotes_and_flags(sample_csv):
     locations = [p.raw_location for p in pending]
     assert "Chicago" in locations
     assert '"Chicago"" --live' not in locations
+
+
+def test_add_location_prevents_duplicate_pending(sample_csv):
+    manager = SheetManager(csv_path=sample_csv)
+    # "Detroit, MI" is already PENDING in sample_csv
+    manager.add_location("detroit, mi")
+    pending = [p.raw_location for p in manager.get_pending_locations()]
+    detroit_count = sum(1 for loc in pending if loc.lower() == "detroit, mi")
+    assert detroit_count == 1

@@ -205,3 +205,80 @@ def test_telegram_bot_dispatches_social_dm_report(mock_pipeline, tmp_path):
         assert any("Daily Lead Report" in c for c in captions)
         assert any("Social Media DM" in c for c in captions)
 
+
+def test_telegram_bot_persists_offset_across_restarts(tmp_path):
+    offset_file = tmp_path / ".telegram_offset"
+    bot1 = TelegramLeadBot(
+        bot_token="test_tok",
+        authorized_chat_id="123",
+        offset_file=str(offset_file)
+    )
+    fake_updates = {
+        "ok": True,
+        "result": [
+            {
+                "update_id": 500,
+                "message": {"chat": {"id": 123}, "text": "/status"}
+            }
+        ]
+    }
+    with patch("requests.Session.get") as mock_get, \
+         patch.object(bot1, "handle_message", return_value="OK"), \
+         patch.object(bot1, "send_message"):
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = fake_updates
+        next_offset = bot1.poll_once(offset=0)
+        assert next_offset == 501
+
+    # New bot instance must load saved offset 501 automatically
+    bot2 = TelegramLeadBot(
+        bot_token="test_tok",
+        authorized_chat_id="123",
+        offset_file=str(offset_file)
+    )
+    assert bot2.load_offset() == 501
+
+
+def test_telegram_bot_async_city_run_does_not_block_polling(mock_pipeline, tmp_path):
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_run():
+        started.set()
+        release.wait(timeout=2.0)
+        return RunMetrics(total_locations=1, total_scraped=5, total_filtered_no_website=1, total_duplicates_skipped=0, total_emails_sent=1)
+
+    mock_pipeline.run.side_effect = slow_run
+    bot = TelegramLeadBot(
+        bot_token="test_tok",
+        authorized_chat_id="123",
+        pipeline=mock_pipeline,
+        offset_file=str(tmp_path / ".telegram_offset")
+    )
+    fake_updates = {
+        "ok": True,
+        "result": [
+            {"update_id": 600, "message": {"chat": {"id": 123}, "text": "Dhanbaad"}}
+        ]
+    }
+    with patch("requests.Session.get") as mock_get, \
+         patch.object(bot, "send_message") as mock_send, \
+         patch.object(bot, "send_document"):
+        mock_get.return_value.status_code = 200
+        mock_get.return_value.json.return_value = fake_updates
+
+        t0 = time.time()
+        next_offset = bot.poll_once(offset=0, async_tasks=True)
+        elapsed = time.time() - t0
+
+        # poll_once must return immediately (< 0.5s) while slow_run is still executing in background
+        assert next_offset == 601
+        assert elapsed < 0.5
+        assert started.wait(timeout=1.0)
+        release.set()
+        bot.wait_for_active_tasks(timeout=2.0)
+        assert any("Completed Dhanbaad" in (c.args[1] if len(c.args) > 1 else "") for c in mock_send.call_args_list)
+

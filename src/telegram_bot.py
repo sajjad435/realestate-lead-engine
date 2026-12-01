@@ -25,7 +25,8 @@ class TelegramLeadBot:
         pipeline: Optional[LeadAcquisitionPipeline] = None,
         pdf_report_path: str = "reports/daily_lead_report.pdf",
         social_dm_csv_path: str = "social_dm_leads.csv",
-        social_dm_pdf_path: str = "reports/social_dm_leads.pdf"
+        social_dm_pdf_path: str = "reports/social_dm_leads.pdf",
+        offset_file: str = ".telegram_offset"
     ):
         self.bot_token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         
@@ -42,8 +43,11 @@ class TelegramLeadBot:
         self.pdf_report_path = pdf_report_path
         self.social_dm_csv_path = social_dm_csv_path
         self.social_dm_pdf_path = social_dm_pdf_path
+        self.offset_file = offset_file
         self.session = requests.Session()
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
+        self._run_lock = threading.Lock()
+        self._active_threads: List[threading.Thread] = []
 
     @property
     def pipeline(self) -> LeadAcquisitionPipeline:
@@ -124,13 +128,41 @@ class TelegramLeadBot:
             logger.error(f"Failed to send Telegram document: {e}")
             return False
 
+    def load_offset(self) -> int:
+        """Loads persisted Telegram update offset so restarts don't replay old messages."""
+        try:
+            if self.offset_file and os.path.exists(self.offset_file):
+                with open(self.offset_file, "r", encoding="utf-8") as f:
+                    val = f.read().strip()
+                    if val.isdigit():
+                        return int(val)
+        except Exception as e:
+            logger.warning(f"Could not load Telegram offset: {e}")
+        return 0
+
+    def save_offset(self, offset: int):
+        """Persists latest processed Telegram update offset."""
+        if not self.offset_file or offset <= 0:
+            return
+        try:
+            parent = os.path.dirname(os.path.abspath(self.offset_file))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(self.offset_file, "w", encoding="utf-8") as f:
+                f.write(str(offset))
+        except Exception as e:
+            logger.warning(f"Could not save Telegram offset: {e}")
+
     def find_daily_pdf(self) -> Optional[str]:
         """
         Finds the generated daily lead PDF report across candidate paths.
         """
-        candidates = [self.pdf_report_path, "reports/daily_lead_report.pdf", "daily_lead_report.pdf"]
+        candidates = [self.pdf_report_path]
+        if self._pipeline is not None and getattr(self._pipeline, "pdf_path", None):
+            candidates.append(self._pipeline.pdf_path)
+        candidates.extend(["reports/daily_lead_report.pdf", "daily_lead_report.pdf"])
         for p in candidates:
-            if os.path.exists(p) and os.path.getsize(p) > 0:
+            if p and os.path.exists(p) and os.path.getsize(p) > 0:
                 return p
         return None
 
@@ -301,7 +333,21 @@ class TelegramLeadBot:
             logger.error(f"Error during lead run for {city}: {e}")
             return f"❌ Error while running pipeline for {city}: {str(e)}"
 
-    def poll_once(self, offset: int = 0) -> int:
+    def _process_and_reply(self, chat_id: str, text: str):
+        """Runs handle_message and dispatches the resulting summary reply."""
+        with self._run_lock:
+            reply_text = self.handle_message(chat_id, text)
+        if reply_text:
+            self.send_message(chat_id, reply_text)
+
+    def wait_for_active_tasks(self, timeout: Optional[float] = None):
+        """Waits for any background worker threads to finish (used in tests/shutdown)."""
+        for t in list(self._active_threads):
+            if t.is_alive():
+                t.join(timeout=timeout)
+        self._active_threads = [t for t in self._active_threads if t.is_alive()]
+
+    def poll_once(self, offset: int = 0, async_tasks: bool = False) -> int:
         """
         Polls Telegram getUpdates endpoint once and processes any new messages.
         Returns the next offset value.
@@ -322,22 +368,40 @@ class TelegramLeadBot:
                 return offset
 
             updates = data.get("result", [])
-            next_offset = offset
+            if not updates:
+                return offset
 
+            next_offset = offset
             for update in updates:
                 update_id = update.get("update_id", 0)
                 if update_id >= next_offset:
                     next_offset = update_id + 1
 
+            # Persist offset immediately so restarts never re-trigger old city runs
+            if next_offset > offset:
+                self.save_offset(next_offset)
+
+            for update in updates:
                 msg = update.get("message", {})
                 chat = msg.get("chat", {})
                 chat_id = chat.get("id")
                 text = msg.get("text", "")
 
                 if chat_id and text:
-                    reply_text = self.handle_message(str(chat_id), text)
-                    if reply_text:
-                        self.send_message(str(chat_id), reply_text)
+                    clean_cmd = text.strip().lower()
+                    is_quick_cmd = clean_cmd in ("/start", "/help", "/status")
+                    if async_tasks and not is_quick_cmd:
+                        t = threading.Thread(
+                            target=self._process_and_reply,
+                            args=(str(chat_id), text),
+                            daemon=True
+                        )
+                        t.start()
+                        self._active_threads.append(t)
+                    else:
+                        reply_text = self.handle_message(str(chat_id), text)
+                        if reply_text:
+                            self.send_message(str(chat_id), reply_text)
 
             return next_offset
         except Exception as e:
@@ -350,12 +414,12 @@ class TelegramLeadBot:
         """
         print("🤖 Telegram Lead Engine Bot is running and waiting for commands...")
         print(f"🔒 Whitelisted Chat ID(s): {', '.join(self.authorized_chat_ids) or 'NONE (Access restricted)'}")
-        offset = 0
+        offset = self.load_offset()
         while True:
             if stop_event and stop_event.is_set():
                 break
             try:
-                offset = self.poll_once(offset=offset)
+                offset = self.poll_once(offset=offset, async_tasks=True)
             except KeyboardInterrupt:
                 print("\n🛑 Telegram Bot stopped by user.")
                 break

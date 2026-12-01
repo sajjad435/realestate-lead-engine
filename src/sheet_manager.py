@@ -59,6 +59,10 @@ class SheetManager:
         clean_loc = re.sub(r'["\']', '', raw_location).split("--")[0].strip()
         if not clean_loc:
             return
+        # Avoid appending duplicate PENDING entries for the same location
+        existing_pending = {p.raw_location.strip().lower() for p in self.get_pending_locations()}
+        if clean_loc.lower() in existing_pending:
+            return
         with open(self.csv_path, mode="a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
             writer.writerow([clean_loc, "PENDING", "0", "0", ""])
